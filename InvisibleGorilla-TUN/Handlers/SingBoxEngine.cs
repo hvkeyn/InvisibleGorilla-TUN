@@ -305,18 +305,19 @@ namespace InvisibleGorillaTUN.Handlers
                 .Append("{\"type\":\"direct\",\"tag\":\"direct\",\"domain_strategy\":\"ipv4_only\"}")
                 .Append("],");
 
-            sb.Append("\"route\":{")
-                .Append("\"auto_detect_interface\":true,\"find_process\":true,")
-                .Append("\"final\":").Append(JsonString(finalOutbound)).Append(',')
-                .Append("\"rules\":[")
-                // Infrastructure bypass — must come before app rules.
-                .Append("{\"ip_cidr\":[\"127.0.0.0/8\"],\"outbound\":\"direct\"},")
-                .Append("{\"ip_is_private\":true,\"outbound\":\"direct\"},");
+            // Rules are collected first and joined with commas: appending each rule with a
+            // trailing comma left invalid JSON ("…}," ) whenever the last optional rule was
+            // skipped, and strict parsers refused the whole config.
+            List<string> rules = new()
+            {
+                "{\"ip_cidr\":[\"127.0.0.0/8\"],\"outbound\":\"direct\"}",
+                "{\"ip_is_private\":true,\"outbound\":\"direct\"}"
+            };
 
             if (!string.IsNullOrWhiteSpace(serverIp))
             {
                 // Keep the XRay<->server connection out of the tunnel to avoid loops.
-                sb.Append("{\"ip_cidr\":[").Append(JsonString($"{serverIp}/32")).Append("],\"outbound\":\"direct\"},");
+                rules.Add("{\"ip_cidr\":[" + JsonString($"{serverIp}/32") + "],\"outbound\":\"direct\"}");
             }
 
             if (apps.Length > 0)
@@ -325,15 +326,16 @@ namespace InvisibleGorillaTUN.Handlers
 
                 // Match by full path, executable name, and folder regex (covers versioned
                 // Yandex/Chrome installs and child processes that live in subfolders).
-                sb.Append("{\"process_path\":[").Append(processPaths).Append("],\"outbound\":")
-                    .Append(JsonString(selectedOutbound)).Append("},")
-                    .Append("{\"process_name\":[").Append(processNames).Append("],\"outbound\":")
-                    .Append(JsonString(selectedOutbound)).Append("},")
-                    .Append("{\"process_path_regex\":[").Append(processPathRegex).Append("],\"outbound\":")
-                    .Append(JsonString(selectedOutbound)).Append('}');
+                rules.Add("{\"process_path\":[" + processPaths + "],\"outbound\":" + JsonString(selectedOutbound) + "}");
+                rules.Add("{\"process_name\":[" + processNames + "],\"outbound\":" + JsonString(selectedOutbound) + "}");
+                rules.Add("{\"process_path_regex\":[" + processPathRegex + "],\"outbound\":" + JsonString(selectedOutbound) + "}");
             }
 
-            sb.Append("]}");
+            sb.Append("\"route\":{")
+                .Append("\"auto_detect_interface\":true,\"find_process\":true,")
+                .Append("\"final\":").Append(JsonString(finalOutbound)).Append(',')
+                .Append("\"rules\":[").Append(string.Join(",", rules)).Append(']')
+                .Append('}');
             sb.Append('}');
 
             return sb.ToString();
