@@ -20,8 +20,43 @@ namespace InvisibleGorillaTUN
             DiagnosticLog.Write("Program", $"IsAdministrator={IsAdministrator()}");
             LogRuntimeFiles();
 
+            if ((args ?? Array.Empty<string>()).Any(arg =>
+                    arg.StartsWith("-command=renderconfig", StringComparison.OrdinalIgnoreCase)))
+            {
+                RenderConfigForSupport(args ?? Array.Empty<string>());
+                return;
+            }
+
             PrintHeadLines();
             InitializeServiceManager();
+
+            void RenderConfigForSupport(string[] rawArgs)
+            {
+                string Flag(string name, string fallback)
+                {
+                    string match = rawArgs.FirstOrDefault(arg =>
+                        arg.StartsWith($"-{name}=", StringComparison.OrdinalIgnoreCase));
+                    return match == null ? fallback : match.Substring(name.Length + 2);
+                }
+
+                try
+                {
+                    string json = Handlers.SingBoxEngine.RenderConfig(
+                        Flag("device", "InvisibleGorilla-XRay"),
+                        Flag("address", "10.0.236.10/30"),
+                        Flag("dns", "77.88.8.8,1.1.1.1"),
+                        Flag("proxy", "127.0.0.1:10801"),
+                        Flag("server", "127.0.0.1"),
+                        Flag("mode", "BYPASS_SELECTED_APPS"),
+                        Array.Empty<string>());
+
+                    Console.WriteLine(json);
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"renderconfig failed: {ex.Message}");
+                }
+            }
 
             void PrintHeadLines()
             {

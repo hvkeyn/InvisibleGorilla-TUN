@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Net;
 using System.Net.Sockets;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -190,6 +191,16 @@ namespace InvisibleGorillaTUN.Handlers
             }
         }
 
+        /// <summary>Renders the sing-box config without starting anything (support/testing).</summary>
+        public static string RenderConfig(
+            string device,
+            string address,
+            string dns,
+            string proxy,
+            string serverIp,
+            string mode,
+            string[] apps)
+            => BuildConfig(device, address, dns, proxy, serverIp, mode, apps);
         private static string BuildConfig(
             string device,
             string address,
@@ -208,7 +219,19 @@ namespace InvisibleGorillaTUN.Handlers
             string selectedOutbound = bypass ? "direct" : "proxy";
 
             string interfaceAddress = address.Contains('/') ? address : $"{address}/30";
-            string safeDns = string.IsNullOrWhiteSpace(dns) ? "8.8.8.8" : dns.Trim();
+            string safeDns = string.IsNullOrWhiteSpace(dns) ? "77.88.8.8" : dns.Trim();
+
+            // The client passes a comma separated list ("77.88.8.8,1.1.1.1"). Writing it as a
+            // single address produced an invalid resolver, so every query failed once the
+            // system cache expired. Emit one server per entry instead.
+            string[] dnsServers = safeDns
+                .Split(new[] { ',', ';', ' ' }, StringSplitOptions.RemoveEmptyEntries)
+                .Select(entry => entry.Trim())
+                .Where(entry => entry.Length > 0)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+            if (dnsServers.Length == 0)
+                dnsServers = new[] { "77.88.8.8" };
 
             string processPaths = string.Join(",", apps.Select(JsonString));
             string processNames = string.Join(",", apps
@@ -237,20 +260,42 @@ namespace InvisibleGorillaTUN.Handlers
             sb.Append("\"log\":{\"level\":\"info\",\"timestamp\":true,\"output\":")
                 .Append(JsonString(LogPath)).Append("},");
 
-            // Resolve DNS directly on the host. Routing through the local SOCKS proxy for
-            // DNS created a bootstrap loop (proxy needs DNS, DNS needs proxy).
-            sb.Append("\"dns\":{\"servers\":[")
-                .Append("{\"tag\":\"dns-direct\",\"address\":").Append(JsonString(safeDns)).Append(",\"detour\":\"direct\"}")
-                .Append("],\"final\":\"dns-direct\"},");
+            // OpenFlux passes doh:<interface-dns>. The SOCKS peer is a loopback IP, so
+            // DNS-over-HTTPS through it does not need a local resolver. Other tunnels keep
+            // direct DNS: sending those queries into the proxy used to loop at bootstrap.
+            if (safeDns.StartsWith("doh:", StringComparison.OrdinalIgnoreCase))
+            {
+                sb.Append("\"dns\":{\"servers\":[")
+                    .Append("{\"tag\":\"dns-proxy\",\"address\":\"https://1.1.1.1/dns-query\",\"detour\":\"proxy\"}")
+                    .Append("],\"final\":\"dns-proxy\",\"strategy\":\"ipv4_only\"},");
+            }
+            else
+            {
+                sb.Append("\"dns\":{\"servers\":[");
+                for (int index = 0; index < dnsServers.Length; index++)
+                {
+                    if (index > 0)
+                        sb.Append(',');
+
+                    sb.Append("{\"tag\":").Append(JsonString($"dns-direct-{index}"))
+                        .Append(",\"address\":").Append(JsonString(dnsServers[index]))
+                        .Append(",\"detour\":\"direct\"}");
+                }
+
+                // The first entry is the primary resolver; the rest stay configured as
+                // alternates so a filtered server can be swapped without regenerating the file.
+                sb.Append("],\"final\":").Append(JsonString("dns-direct-0")).Append('}').Append(',');
+            }
 
             sb.Append("\"inbounds\":[{")
                 .Append("\"type\":\"tun\",\"tag\":\"tun-in\",")
                 .Append("\"interface_name\":").Append(JsonString(device)).Append(',')
                 .Append("\"inet4_address\":").Append(JsonString(interfaceAddress)).Append(',')
                 .Append("\"mtu\":1500,")
-                // Only loopback must stay off the hijacked route table; LAN is handled
-                // by the ip_is_private rule below.
-                .Append("\"inet4_route_exclude_address\":[\"127.0.0.0/8\"],")
+                // The server must stay off the OS route table. A route rule that sends
+                // it to "direct" is not enough: auto_route captures that egress and the
+                // tunnel dials itself. LAN stays direct via ip_is_private below.
+                .Append("\"inet4_route_exclude_address\":[").Append(BuildInet4RouteExcludes(serverIp)).Append("],")
                 .Append("\"endpoint_independent_nat\":true,")
                 .Append("\"auto_route\":true,\"strict_route\":false,\"stack\":\"gvisor\",\"sniff\":true,\"sniff_override_destination\":false")
                 .Append("}],");
@@ -292,6 +337,25 @@ namespace InvisibleGorillaTUN.Handlers
             sb.Append('}');
 
             return sb.ToString();
+        }
+
+        private static string BuildInet4RouteExcludes(string serverIp)
+        {
+            List<string> excludes = new() { "\"127.0.0.0/8\"" };
+            foreach (string part in (serverIp ?? string.Empty).Split(new[] { ',', ';' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                string candidate = part.Trim();
+                int slash = candidate.IndexOf('/');
+                if (slash > 0)
+                    candidate = candidate.Substring(0, slash);
+                if (IPAddress.TryParse(candidate, out IPAddress address)
+                    && address.AddressFamily == AddressFamily.InterNetwork)
+                {
+                    excludes.Add(JsonString($"{address}/32"));
+                }
+            }
+
+            return string.Join(",", excludes);
         }
 
         private static IEnumerable<string> BuildProcessPathRegex(string[] apps)
